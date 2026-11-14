@@ -183,7 +183,8 @@
   const MAX_OPEN = 6;                 // limite de telas decodificando ao mesmo tempo (poupa RAM/CPU)
   // perfis de transmissão: fps pedido, teto de bitrate por espectador e o que sacrificar quando a rede aperta
   const QUALITY = {
-    60: { fps: 60, bitrate: 8_000_000, hint: "motion", degrade: "balanced" },
+    // "detail" + "maintain-resolution": quando a rede aperta cai o fps, nunca a resolução (testado: 1080p a ~58 fps)
+    60: { fps: 60, bitrate: 8_000_000, hint: "detail", degrade: "maintain-resolution" },
     30: { fps: 30, bitrate: 5_000_000, hint: "detail", degrade: "maintain-resolution" },
     15: { fps: 15, bitrate: 3_000_000, hint: "detail", degrade: "maintain-resolution" },
   };
@@ -535,20 +536,10 @@
     const pc = new RTCPeerConnection({ iceServers: S.ice });
     S.hostPeers.set(cid, pc);
     S.stream.getTracks().forEach(t => pc.addTrack(t, S.stream));
-    preferHardwareCodec(pc);
     pc.onicecandidate = e => e.candidate && send({ type: "candidate", to: cid, data: e.candidate });
     await pc.setLocalDescription(await pc.createOffer());
     send({ type: "offer", to: cid, data: pc.localDescription });
     await tunePeer(pc, QUALITY[$("quality").value] || QUALITY[60]);
-  }
-  // H264 costuma ter codificação por hardware: sem isso o navegador gasta CPU, fica "limitado por CPU" e derruba a resolução
-  function preferHardwareCodec(pc) {
-    try {
-      const tr = pc.getTransceivers().find(t => t.sender && t.sender.track && t.sender.track.kind === "video");
-      if (!tr || !tr.setCodecPreferences || !window.RTCRtpSender || !RTCRtpSender.getCapabilities) return;
-      const rank = c => ({ "video/h264": 0, "video/vp9": 1, "video/vp8": 2 })[c.mimeType.toLowerCase()] ?? 3;
-      tr.setCodecPreferences([...RTCRtpSender.getCapabilities("video").codecs].sort((a, b) => rank(a) - rank(b)));
-    } catch (_) {}
   }
   // o navegador trata o fps pedido na captura como sugestão: reforça na trilha e no envio
   function tuneTrack(track, q) {
