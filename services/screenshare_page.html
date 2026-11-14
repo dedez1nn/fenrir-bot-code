@@ -39,6 +39,8 @@
   .btn.stop { background: var(--live); color: #fff; }
   .btn.primary:hover, .btn.stop:hover { filter: brightness(1.08); }
   .btn:disabled { opacity: .45; cursor: not-allowed; filter: none; }
+  .quality { height: 34px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); font: inherit; font-size: 12.5px; padding: 0 8px; }
+  .quality:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .seg { display: inline-flex; border-radius: 8px; background: var(--surface); padding: 2px; }
   .seg button { border: 0; background: none; width: 30px; height: 30px; border-radius: 6px; color: var(--muted); display: grid; place-items: center; }
   .seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--accent); }
@@ -161,6 +163,11 @@
     <button class="btn" id="closeAll" type="button" title="Fechar todas as telas" aria-label="Fechar todas as telas">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="12" height="9" rx="1.5"/><path d="M6 6l4 3M10 6l-4 3"/></svg>
     </button>
+    <select class="quality" id="quality" title="Qualidade da minha transmissão" aria-label="Qualidade da minha transmissão">
+      <option value="60">Fluido · 60 fps</option>
+      <option value="30">Equilibrado · 30 fps</option>
+      <option value="15">Leve · 15 fps</option>
+    </select>
     <button class="btn primary" id="share" type="button" disabled>Compartilhar</button>
   </header>
 
@@ -174,7 +181,12 @@
 (() => {
   "use strict";
   const MAX_OPEN = 6;                 // limite de telas decodificando ao mesmo tempo (poupa RAM/CPU)
-  const MAX_BITRATE = 2_000_000;      // teto de envio por espectador
+  // perfis de transmissão: fps pedido, teto de bitrate por espectador e o que sacrificar quando a rede aperta
+  const QUALITY = {
+    60: { fps: 60, bitrate: 6_000_000, hint: "motion", degrade: "maintain-framerate" },
+    30: { fps: 30, bitrate: 3_000_000, hint: "motion", degrade: "balanced" },
+    15: { fps: 15, bitrate: 1_500_000, hint: "detail", degrade: "maintain-resolution" },
+  };
   const $ = id => document.getElementById(id);
   const root = document.documentElement;
   const token = new URLSearchParams(location.search).get("t") || "";
@@ -498,13 +510,14 @@
   // ---------- quem transmite (host)
   $("share").onclick = async () => {
     if (S.stream) return stopCapture(true);
+    const q = QUALITY[$("quality").value] || QUALITY[60];
     try {
       S.stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 15, max: 20 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false,
+        video: { frameRate: { ideal: q.fps }, width: { max: 1920 }, height: { max: 1080 } }, audio: false,
       });
     } catch (_) { return toast("Compartilhamento cancelado ou negado pelo navegador."); }
     const track = S.stream.getVideoTracks()[0];
-    track.contentHint = "detail";
+    tuneTrack(track, q);
     track.addEventListener("ended", () => stopCapture(true));
     send({ type: "live" });
     renderBar();
@@ -525,10 +538,34 @@
     pc.onicecandidate = e => e.candidate && send({ type: "candidate", to: cid, data: e.candidate });
     await pc.setLocalDescription(await pc.createOffer());
     send({ type: "offer", to: cid, data: pc.localDescription });
+    await tunePeer(pc, QUALITY[$("quality").value] || QUALITY[60]);
+  }
+  // o navegador trata o fps pedido na captura como sugestão: reforça na trilha e no envio
+  function tuneTrack(track, q) {
+    track.contentHint = q.hint;
+    track.applyConstraints({ frameRate: { ideal: q.fps } }).catch(() => {});
+  }
+  async function tunePeer(pc, q) {
     for (const s of pc.getSenders()) {
-      try { const p = s.getParameters(); if (!p.encodings || !p.encodings.length) p.encodings = [{}]; p.encodings[0].maxBitrate = MAX_BITRATE; await s.setParameters(p); } catch (_) {}
+      try {   // bitrate e fps primeiro: um navegador sem degradationPreference não pode derrubar os dois
+        const p = s.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        p.encodings[0].maxBitrate = q.bitrate;
+        p.encodings[0].maxFramerate = q.fps;
+        await s.setParameters(p);
+      } catch (_) {}
+      try { const p = s.getParameters(); p.degradationPreference = q.degrade; await s.setParameters(p); } catch (_) {}
     }
   }
+  try { const saved = localStorage.getItem("fenrir-tela-quality"); if (QUALITY[saved]) $("quality").value = saved; } catch (_) {}
+  $("quality").onchange = () => {
+    const q = QUALITY[$("quality").value];
+    try { localStorage.setItem("fenrir-tela-quality", $("quality").value); } catch (_) {}
+    if (!S.stream || !q) return;              // sem transmitir: vale na próxima
+    tuneTrack(S.stream.getVideoTracks()[0], q);
+    S.hostPeers.forEach(pc => tunePeer(pc, q));
+    toast(`Qualidade: ${q.fps} fps`);
+  };
   function closeHostPeer(cid) { const pc = S.hostPeers.get(cid); if (pc) { pc.close(); S.hostPeers.delete(cid); } }
 
   function shutdown() {
