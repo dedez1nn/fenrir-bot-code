@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import re
 from dataclasses import dataclass, field
+from typing import Callable
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -86,6 +87,9 @@ class RunePageSpec:
     secondary: TreeSpec
     shards: list[Shard]
     cards: list[Card] = field(default_factory=list)
+    header_h: int = 0                                        # faixa extra no topo (ex: confronto)
+    header: Callable[[Image.Image], None] | None = None      # desenha a faixa; recebe o canvas
+    footer: str = ""                                         # crédito de fonte no rodapé
 
 
 # ─── Fontes e texto ──────────────────────────────────────────────────────────
@@ -153,20 +157,32 @@ def wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int, max_lines
 
 # ─── Primitivas de desenho ───────────────────────────────────────────────────
 
-def _background(color_l, color_r, height: int = H) -> Image.Image:
-    img = Image.new("RGBA", (W, height))
+def _background(color_l, color_r, height: int = H, width: int = W,
+                glow_x: tuple[int, int] | None = None) -> Image.Image:
+    img = Image.new("RGBA", (width, height))
     px = ImageDraw.Draw(img)
     for y in range(height):
         t = y / (height - 1)
-        px.line([(0, y), (W, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(BG_TOP, BG_BOTTOM)) + (255,))
-    for cx, color in ((X_LEFT + 30, color_l), (X_RIGHT + 30, color_r)):
-        glow = Image.new("RGBA", (W, height), (0, 0, 0, 0))
+        px.line([(0, y), (width, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(BG_TOP, BG_BOTTOM)) + (255,))
+    gx = glow_x or (X_LEFT + 30, X_RIGHT + 30)
+    for cx, color in zip(gx, (color_l, color_r)):
+        glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         ImageDraw.Draw(glow).ellipse([cx - 230, -170, cx + 230, 230], fill=color + (46,))
         img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(70)))
     d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, W - 1, height - 1], outline=GOLD + (140,), width=2)
-    d.rectangle([8, 8, W - 9, height - 9], outline=GOLD + (50,), width=1)
+    d.rectangle([0, 0, width - 1, height - 1], outline=GOLD + (140,), width=2)
+    d.rectangle([8, 8, width - 9, height - 9], outline=GOLD + (50,), width=1)
     return img
+
+
+FOOTER_H = 28
+
+
+def draw_footer(canvas: Image.Image, text: str) -> None:
+    """Crédito de fonte no canto inferior direito (reserve FOOTER_H de altura)."""
+    font = _font("body", 13)
+    ImageDraw.Draw(canvas).text((canvas.width - X_LEFT - font.getlength(text), canvas.height - FOOTER_H - 4),
+                                text, font=font, fill=MUTED)
 
 
 def _dim(icon: Image.Image) -> Image.Image:
@@ -295,9 +311,9 @@ def _card_height(card: Card, width: int) -> int:
     return CARD_PAD + 28 + body + CARD_PAD - 4
 
 
-def _layout_cards(cards: list[Card]) -> list[list[tuple[Card, int, int]]]:
+def _layout_cards(cards: list[Card], width: int = W) -> list[list[tuple[Card, int, int]]]:
     """Linhas de cards: (card, x, largura). Cards `wide` ocupam uma linha; os outros dividem uma."""
-    full = W - 2 * X_LEFT
+    full = width - 2 * X_LEFT
     rows: list[list[tuple[Card, int, int]]] = []
     narrow: list[Card] = []
     for c in cards:
@@ -346,13 +362,16 @@ def _draw_cards(canvas: Image.Image, rows: list[list[tuple[Card, int, int]]], y:
 def render_rune_page(spec: RunePageSpec) -> bytes:
     rows = _layout_cards(spec.cards)
     strip = _strip_height(rows)
-    total_h = H if not rows else STRIP_TOP + strip + 30
+    oy = spec.header_h
+    total_h = oy + (H if not rows else STRIP_TOP + strip + 30) + (FOOTER_H if spec.footer else 0)
     canvas = _background(spec.primary.color, spec.secondary.color, total_h)
+    if spec.header:
+        spec.header(canvas)
     d = ImageDraw.Draw(canvas)
 
     # ── coluna esquerda: árvore primária (keystone e menores no mesmo eixo vertical)
     p, x0 = spec.primary, X_LEFT
-    y, hcy = _header(canvas, p, x0, 34)
+    y, hcy = _header(canvas, p, x0, 34 + oy)
     y += 24
     d.text((x0 + TEXT, y - 19), "RUNA ESSENCIAL", font=_font("bold", 13), fill=GOLD)
     ks_cy = y + 52
@@ -369,7 +388,7 @@ def render_rune_page(spec: RunePageSpec) -> bytes:
 
     # ── coluna direita: árvore secundária + fragmentos
     s, x0 = spec.secondary, X_RIGHT
-    y, hcy = _header(canvas, s, x0, 34)
+    y, hcy = _header(canvas, s, x0, 34 + oy)
     y = _minor_rows(canvas, s, x0, y + 14, line_from=hcy + 28) + 8
     d.line([(x0, y), (x0 + COL_W, y)], fill=GOLD + (70,), width=1)
     d.text((x0, y + 14), "FRAGMENTOS", font=_font("bold", 13), fill=GOLD)
@@ -380,7 +399,9 @@ def render_rune_page(spec: RunePageSpec) -> bytes:
         y += 54
 
     if rows:
-        _draw_cards(canvas, rows, STRIP_TOP)
+        _draw_cards(canvas, rows, STRIP_TOP + oy)
+    if spec.footer:
+        draw_footer(canvas, spec.footer)
 
     out = io.BytesIO()
     canvas.convert("RGB").save(out, format="PNG", optimize=True)

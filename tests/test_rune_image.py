@@ -133,3 +133,43 @@ def test_build_spec_valida_entrada():
         build_rune_spec(make_build(ids=(8010, 9111)), PERK_INFO, TREE_INFO, {})
     with pytest.raises(ValueError):
         build_rune_spec(make_build(ids=(1, 2, 3, 4, 5, 6, 7, 8, 9)), PERK_INFO, TREE_INFO, {})
+
+
+# ─── imagens dos comandos (services/lol_image.py) ────────────────────────────
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    return Image.open(io.BytesIO(data)).size
+
+
+def test_pagina_com_cabecalho_de_confronto_fica_mais_alta():
+    from services.lol_image import MatchupHeader, draw_matchup_header
+    from services.rune_image import render_rune_page
+    build = make_build()
+    spec = build_rune_spec(build, PERK_INFO, TREE_INFO, fake_images(build))
+    base = _png_size(render_rune_page(spec))
+    spec.footer = "Dados: teste"
+    header = MatchupHeader("Fiora", None, "Ornn", None, 51.3, "Topo", "16.21", 1200, "Fiora tem vantagem")
+    spec.header_h = MatchupHeader.HEIGHT
+    spec.header = lambda canvas: draw_matchup_header(canvas, header)
+    com = _png_size(render_rune_page(spec))
+    assert com[0] == base[0] and com[1] > base[1] + MatchupHeader.HEIGHT - 1
+
+
+def test_runas_condensadas_e_counters_geram_png():
+    from services.lol_image import (CounterRow, CountersSpec, RunesOverviewSpec, column_from_build,
+                                    render_counters, render_runes_overview)
+    from services.rune_image import Card
+    build = make_build()
+    imgs = fake_images(build)
+    cols = [column_from_build(build, i + 1, PERK_INFO, TREE_INFO, imgs, "Amostra pequena") for i in range(3)]
+    png = render_runes_overview(RunesOverviewSpec(
+        "Fiora", None, "vs Ornn", "Topo", "16.21", 5000, cols,
+        cards=[Card("Como jogar", ["Dica."])], column_cards=[Card("Por que", ["Motivo."])] * 3, footer="x"))
+    w, h = _png_size(png)
+    assert w > 1300 and h > 600
+    rows = [CounterRow(f"Champ{i}", None, 55 - i, 300) for i in range(5)]
+    png2 = render_counters(CountersSpec("Fiora", None, "Topo", "16.21", 100, rows, rows[:2],
+                                        cards=[Card("Como jogar", ["Dica."])], footer="x"))
+    assert _png_size(png2)[0] == W
+    # sem dados, ainda desenha
+    assert render_counters(CountersSpec("Fiora", None, "Topo", "16.21", 100, [], []))

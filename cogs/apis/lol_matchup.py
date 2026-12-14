@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import dataclasses
 import re
 import unicodedata
 
@@ -25,6 +26,17 @@ from services.opgg import (
     slugify,
 )
 from services.rune_insight import Opponent, build_reasons, riot_tips
+from services.lol_image import (
+    BuildColumn,
+    CounterRow,
+    CountersSpec,
+    MatchupHeader,
+    RunesOverviewSpec,
+    column_from_build,
+    draw_matchup_header,
+    render_counters,
+    render_runes_overview,
+)
 from services.rune_image import (
     SHARD_PT,
     Card,
@@ -104,6 +116,20 @@ def verdict(name_a: str, name_b: str, wr_a: float) -> tuple[str, discord.Color]:
     color = COLOR_WIN if diff > 0 else COLOR_LOSE
     icon = "🟢" if diff > 0 else "🔴"
     return f"{icon} **{leader}** tem {force} (**{fmt_pct(50 + lead)}** de vitória)", color
+
+
+def verdict_plain(name_a: str, name_b: str, wr_a: float) -> str:
+    """Veredito sem markdown nem emoji, para desenhar dentro da imagem."""
+    diff = wr_a - 50
+    if abs(diff) < 1.0:
+        return f"Matchup equilibrado entre {name_a} e {name_b}"
+    leader, lead = (name_a, diff) if diff > 0 else (name_b, -diff)
+    force = "leve vantagem" if lead < 2.5 else "vantagem" if lead < 5 else "grande vantagem"
+    return f"{leader} tem {force} ({fmt_pct(50 + lead)} de vitória)"
+
+
+def sample_note_plain(games: int) -> str:
+    return sample_note(games).replace("⚠️ ", "")
 
 
 def role_tag(role: str) -> str:
@@ -321,38 +347,124 @@ class LolMatchupCog(commands.Cog):
             cards.append(Card(f"Cuidado com {versus['name']}", careful, accent=(226, 84, 92)))
         return cards
 
-    async def _page_png(self, build: RuneBuild, cards: list[Card] | None = None) -> bytes | None:
-        """PNG da página de runas no estilo do cliente (None se não for possível gerar)."""
+    async def _load_icons(self, urls: list[str]) -> dict[str, Image.Image]:
+        urls = list(dict.fromkeys(u for u in urls if u))
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            loaded = await asyncio.gather(*(self._fetch_icon(session, u) for u in urls))
+        return {u: img for u, img in zip(urls, loaded) if img is not None}
+
+    def _remember(self, key: tuple, png: bytes) -> bytes:
+        if len(self._page_cache) >= 200:
+            self._page_cache.clear()
+        self._page_cache[key] = png
+        return png
+
+    async def _page_png(self, build: RuneBuild, cards: list[Card] | None = None,
+                        header: MatchupHeader | None = None,
+                        header_icons: tuple[str, str] | None = None) -> bytes | None:
+        """PNG da página de runas no estilo do cliente (None se não for possível gerar).
+
+        Com `header`, o confronto (retratos, barra de vitória, patch e amostra) vai na própria imagem.
+        """
         cards = cards or []
-        key = (tuple(build.perk_ids), tuple((c.title, tuple(c.items)) for c in cards))
+        key = ("page", tuple(build.perk_ids), tuple((c.title, tuple(c.items)) for c in cards),
+               header.key() if header else None)
         if key in self._page_cache:
             return self._page_cache[key]
         urls = required_urls(build, self.perk_info, self.tree_info)
         if not urls:
             return None
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                loaded = await asyncio.gather(*(self._fetch_icon(session, u) for u in urls))
-            images = {u: img for u, img in zip(urls, loaded) if img is not None}
+            images = await self._load_icons(urls + list(header_icons or ()))
+            if header and header_icons:
+                header = dataclasses.replace(header, a_icon=images.get(header_icons[0]),
+                                             b_icon=images.get(header_icons[1]))
 
             def work() -> bytes:
                 spec = build_rune_spec(build, self.perk_info, self.tree_info, images)
                 spec.cards = cards
+                spec.footer = SOURCE_TEXT
+                if header:
+                    spec.header_h = MatchupHeader.HEIGHT
+                    spec.header = lambda canvas: draw_matchup_header(canvas, header)
                 return render_rune_page(spec)
 
             png = await asyncio.to_thread(work)
         except (ValueError, KeyError, OSError):
             return None
-        if len(self._page_cache) >= 200:
-            self._page_cache.clear()
-        self._page_cache[key] = png
-        return png
+        return self._remember(key, png)
 
-    async def _page_file(self, build: RuneBuild, filename: str,
-                         cards: list[Card] | None = None) -> discord.File | None:
-        png = await self._page_png(build, cards)
+    async def _page_file(self, build: RuneBuild, filename: str, cards: list[Card] | None = None,
+                         header: MatchupHeader | None = None,
+                         header_icons: tuple[str, str] | None = None) -> discord.File | None:
+        png = await self._page_png(build, cards, header, header_icons)
         return discord.File(io.BytesIO(png), filename=filename) if png else None
+
+    async def _overview_file(self, champ: dict, runes: RuneData, builds: list[RuneBuild],
+                             versus: dict | None, reasons: list[Card | None], cards: list[Card],
+                             filename: str) -> discord.File | None:
+        """Imagem única com as páginas de runas mais jogadas lado a lado."""
+        key = ("overview", champ["id"], runes.role, runes.patch, versus["id"] if versus else None,
+               tuple(tuple(b.perk_ids) for b in builds),
+               tuple((c.title, tuple(c.items)) for c in cards if c))
+        png = self._page_cache.get(key)
+        if png is None:
+            urls = [u for b in builds for u in required_urls(b, self.perk_info, self.tree_info)]
+            if not urls:
+                return None
+            champ_url = self._champ_icon(champ["id"])
+            try:
+                images = await self._load_icons(urls + [champ_url])
+
+                def work() -> bytes:
+                    columns = [column_from_build(b, i + 1, self.perk_info, self.tree_info, images,
+                                                 sample_note_plain(b.play)) for i, b in enumerate(builds)]
+                    return render_runes_overview(RunesOverviewSpec(
+                        champ_name=champ["name"], champ_icon=images.get(champ_url),
+                        title_extra=f"vs {versus['name']}" if versus else "",
+                        role=ROLE_LABELS.get(runes.role, runes.role.title()), patch=runes.patch,
+                        total_play=runes.total_play, columns=columns, cards=cards,
+                        column_cards=reasons, footer=SOURCE_TEXT))
+
+                png = await asyncio.to_thread(work)
+            except (ValueError, KeyError, OSError):
+                return None
+            self._remember(key, png)
+        return discord.File(io.BytesIO(png), filename=filename)
+
+    def _slug_index(self) -> dict[str, str]:
+        return {slugify(cid): cid for cid in self.champions}
+
+    async def _counters_file(self, champ: dict, counters: CounterData, cards: list[Card],
+                             filename: str) -> discord.File | None:
+        validos = [e for e in counters.entries if e.play >= MIN_GAMES_RANKING]
+        fortes = sorted(validos, key=lambda e: e.win_rate, reverse=True)[:5]
+        fracos = sorted(validos, key=lambda e: e.win_rate)[:5]
+        slugs = self._slug_index()
+
+        def url_of(e) -> str:
+            cid = slugs.get(e.key)
+            return self._champ_icon(cid) if cid else e.image_url
+
+        champ_url = self._champ_icon(champ["id"])
+        try:
+            images = await self._load_icons([champ_url] + [url_of(e) for e in fortes + fracos])
+
+            def rows(lista):
+                return [CounterRow(e.name, images.get(url_of(e)), e.win_rate, e.play) for e in lista]
+
+            def work() -> bytes:
+                return render_counters(CountersSpec(
+                    champ_name=champ["name"], champ_icon=images.get(champ_url),
+                    role=ROLE_LABELS.get(counters.role, counters.role.title()), patch=counters.patch,
+                    min_games=MIN_GAMES_RANKING, strong=rows(fortes), weak=rows(fracos),
+                    cards=cards, footer=SOURCE_TEXT))
+
+            png = await asyncio.to_thread(work)
+        except (ValueError, KeyError, OSError):
+            return None
+        return discord.File(io.BytesIO(png), filename=filename)
 
     def rune_embed(self, titulo: str, build: RuneBuild, filename: str) -> discord.Embed:
         aviso = sample_note(build.play)
@@ -489,38 +601,34 @@ class LolMatchupCog(commands.Cog):
             entry = counters.find(slug_b)
             if entry is None:
                 raise OpggNotFound("confronto sem amostra")
-            runes_a, runes_b, general_a, general_b = await asyncio.gather(
+            # só as runas do primeiro campeão (o do usuário): específicas do confronto e a geral p/ comparar
+            runes_a, general_a = await asyncio.gather(
                 self._runes_or_none(slug_a, counters.role, slug_b),
-                self._runes_or_none(slug_b, counters.role, slug_a),
-                self._runes_or_none(slug_a, counters.role, None),   # página geral, para comparar
-                self._runes_or_none(slug_b, counters.role, None),
+                self._runes_or_none(slug_a, counters.role, None),
             )
-            embed = self.embed_matchup(a, b, counters.role, counters, runes_a, runes_b, text_runes=False)
+            embed = self.embed_matchup(a, b, counters.role, counters, runes_a, None, text_runes=False)
         except OpggError as exc:
             await self._falha_opgg(interaction, exc, f"**{a['name']} vs {b['name']}** nessa rota")
             return
 
-        embeds, files = [embed], []
-        sides = ((a, b, runes_a, general_a, "runas_a.png"), (b, a, runes_b, general_b, "runas_b.png"))
-
-        async def page_for(champ, rival, runes, general, fn):
-            if not (runes and runes.builds):
-                return None
-            top = runes.builds[0]
-            cards = await self._cards_for(champ, top, general.builds[0] if general and general.builds else None, rival)
-            return await self._page_file(top, fn, cards)
-
-        pages = await asyncio.gather(*(page_for(*side) for side in sides))
-        for (champ, _rival, runes, _general, fn), page in zip(sides, pages):
-            if page:  # imagem no estilo do cliente
-                top = runes.builds[0]
-                embeds.append(self.rune_embed(
-                    f"🔮  Runas de {champ['name']}  ·  {keystone_name(top, self.perk_names)}", top, fn))
-                files.append(page)
-            else:     # fallback em texto
-                nome, valor = self._rune_field(f"🔮  Runas de {champ['name']}", runes)
-                embed.add_field(name=nome, value=valor, inline=True)
-        await interaction.followup.send(embeds=embeds, files=files)
+        page = None
+        if runes_a and runes_a.builds:
+            top = runes_a.builds[0]
+            cards = await self._cards_for(a, top, general_a.builds[0] if general_a and general_a.builds else None, b)
+            header = MatchupHeader(
+                a_name=a["name"], a_icon=None, b_name=b["name"], b_icon=None, wr_a=entry.win_rate,
+                role=ROLE_LABELS.get(counters.role, counters.role.title()), patch=counters.patch,
+                games=entry.play, verdict=verdict_plain(a["name"], b["name"], entry.win_rate),
+                note=sample_note_plain(entry.play))
+            page = await self._page_file(top, "matchup.png", cards, header,
+                                         (self._champ_icon(a["id"]), self._champ_icon(b["id"])))
+        if page:   # tudo (confronto, runas e dicas) dentro da imagem
+            await interaction.followup.send(file=page)
+            return
+        # fallback em texto se a imagem não puder ser gerada
+        nome, valor = self._rune_field(f"🔮  Runas de {a['name']}", runes_a)
+        embed.add_field(name=nome, value=valor, inline=False)
+        await interaction.followup.send(embed=embed)
 
     async def _runes_or_none(self, champ: str, role: str, versus: str | None) -> RuneData | None:
         try:
@@ -557,37 +665,26 @@ class LolMatchupCog(commands.Cog):
         try:
             resolved = role_n or (await self.opgg.get_counters(slug)).role
             runes = await self.opgg.get_runes(slug, resolved, slugify(versus["id"]) if versus else None)
-            embed = self.embed_runas(champ, runes, versus, text_builds=False)
         except OpggError as exc:
             await self._falha_opgg(interaction, exc, f"runas de **{champ['name']}**")
             return
 
-        embeds, files = [embed], []
         top3 = runes.builds[:3]
         general = None
         if versus:
             g = await self._runes_or_none(slug, resolved, None)
             general = g.builds[0] if g and g.builds else None
         first_cards = await self._cards_for(champ, top3[0], general, versus)
-        # as dicas da Riot aparecem só na primeira imagem; as demais levam só o motivo da página
-        card_sets = [first_cards] + [
-            [c for c in await self._cards_for(champ, b, general, versus) if c.wide] for b in top3[1:]
-        ]
-        pages = await asyncio.gather(*(
-            self._page_file(b, f"runas_{i}.png", card_sets[i]) for i, b in enumerate(top3)
-        ))
-        for i, (build, page) in enumerate(zip(top3, pages)):
-            titulo = f"{MEDALS[i]}  {keystone_name(build, self.perk_names)}"
-            if page:
-                embeds.append(self.rune_embed(titulo, build, f"runas_{i}.png"))
-                files.append(page)
-            else:
-                embed.add_field(
-                    name=titulo,
-                    value=f"{rune_lines(build, self.perk_names)}\n\n{rune_stats_line(build)}",
-                    inline=False,
-                )
-        await interaction.followup.send(embeds=embeds, files=files)
+        # motivo de cada página sob a sua coluna; dicas da Riot em faixa abaixo de tudo
+        reasons: list[Card | None] = [next((c for c in first_cards if c.wide), None)]
+        for b in top3[1:]:
+            reasons.append(next((c for c in await self._cards_for(champ, b, general, versus) if c.wide), None))
+        tips = [c for c in first_cards if not c.wide]
+        page = await self._overview_file(champ, runes, top3, versus, reasons, tips, "runas.png")
+        if page:
+            await interaction.followup.send(file=page)
+            return
+        await interaction.followup.send(embed=self.embed_runas(champ, runes, versus))
 
     @app_commands.command(name="lol-counters", description="Contra quem um campeão é forte ou fraco")
     @app_commands.describe(campeao="Campeão", role="Rota (padrão: a mais jogada)")
@@ -608,11 +705,16 @@ class LolMatchupCog(commands.Cog):
             return
         try:
             counters = await self.opgg.get_counters(slugify(champ["id"]), role_n)
-            embed = self.embed_counters(champ, counters)
         except OpggError as exc:
             await self._falha_opgg(interaction, exc, f"matchups de **{champ['name']}**")
             return
-        await interaction.followup.send(embed=embed)
+        tips = riot_tips((await self._champ_detail(champ["id"])).get("allytips"))
+        cards = [Card(f"Como jogar de {champ['name']}", tips, accent=(96, 204, 132))] if tips else []
+        page = await self._counters_file(champ, counters, cards, "counters.png")
+        if page:
+            await interaction.followup.send(file=page)
+            return
+        await interaction.followup.send(embed=self.embed_counters(champ, counters))
 
 
 def _norm_key(ddragon_id: str) -> str:

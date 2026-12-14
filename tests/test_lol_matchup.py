@@ -290,17 +290,17 @@ class TestCog:
         inter.followup = Mock(send=AsyncMock())
         await LolMatchupCog.lol_matchup.callback(cog, inter, "fiora", "ornn", "topo")
         kwargs = inter.followup.send.await_args.kwargs
-        assert len(kwargs["embeds"]) == 1 and kwargs["files"] == []
-        embed = kwargs["embeds"][0]
-        assert "Fiora" in embed.title and len(embed.fields) == 4   # barras, amostra, 2 de runas em texto
+        assert "file" not in kwargs
+        embed = kwargs["embed"]
+        assert "Fiora" in embed.title and len(embed.fields) == 3   # barras, amostra, runas só do Fiora
 
-    async def test_comando_matchup_com_imagens_e_cards(self, cog):
+    async def test_comando_matchup_so_runas_do_primeiro_com_tudo_na_imagem(self, cog):
         cog.opgg._fetch = fake_fetch()
         cog.opgg._min_interval = 0
         enviados = []
 
-        async def page_file(build, fn, cards=None):
-            enviados.append((fn, cards))
+        async def page_file(build, fn, cards=None, header=None, header_icons=None):
+            enviados.append((fn, cards, header))
             return discord.File(io.BytesIO(b"png"), filename=fn)
 
         cog._page_file = page_file
@@ -309,33 +309,60 @@ class TestCog:
         inter.followup = Mock(send=AsyncMock())
         await LolMatchupCog.lol_matchup.callback(cog, inter, "fiora", "ornn", None)
         kwargs = inter.followup.send.await_args.kwargs
-        assert len(kwargs["embeds"]) == 3 and len(kwargs["files"]) == 2
-        assert kwargs["embeds"][1].image.url == "attachment://runas_a.png"
-        assert "Runas de Fiora" in kwargs["embeds"][1].title
-        assert len(kwargs["embeds"][0].fields) == 2                 # só barras e amostra
-        titulos = [[c.title for c in cards] for _, cards in enviados]
-        assert titulos[0] == ["Por que essa página contra Ornn?", "Como jogar de Fiora", "Cuidado com Ornn"]
-        assert titulos[1][-1] == "Cuidado com Fiora"
+        assert set(kwargs) == {"file"}                       # sem embed: tudo vai na imagem
+        assert len(enviados) == 1                            # só as runas do primeiro campeão
+        _fn, cards, header = enviados[0]
+        assert [c.title for c in cards] == ["Por que essa página contra Ornn?", "Como jogar de Fiora",
+                                            "Cuidado com Ornn"]
+        assert (header.a_name, header.b_name, header.role) == ("Fiora", "Ornn", "Topo")
+        assert header.patch == "16.21" and abs(header.wr_a - 51.3) < 0.1
+        assert "Fiora" in header.verdict and "**" not in header.verdict
 
-    async def test_comando_runas_com_imagens(self, cog):
+    async def test_comando_runas_uma_imagem_condensada(self, cog):
         cog.opgg._fetch = AsyncMock(side_effect=lambda url: make_html(
             counters_flight(ENTRIES) if "/counters" in url else
             runes_flight([rune_build(), rune_build(keystone="Grasp", play=54, win=27)])))
         cog.opgg._min_interval = 0
-        usados = []
+        chamadas = []
 
-        async def page_file(build, fn, cards=None):
-            usados.append((fn, [c.title for c in (cards or [])]))
-            return discord.File(io.BytesIO(b"png"), filename=fn)
+        async def overview(champ, runes, builds, versus, reasons, cards, filename):
+            chamadas.append((len(builds), [c.title if c else None for c in reasons], [c.title for c in cards]))
+            return discord.File(io.BytesIO(b"png"), filename=filename)
 
-        cog._page_file = page_file
+        cog._overview_file = overview
         inter = Mock(spec=discord.Interaction)
         inter.response = Mock(defer=AsyncMock())
         inter.followup = Mock(send=AsyncMock())
         await LolMatchupCog.lol_runas.callback(cog, inter, "fiora", None, None)
         kwargs = inter.followup.send.await_args.kwargs
-        assert len(kwargs["embeds"]) == 3 and len(kwargs["files"]) == 2
-        assert kwargs["embeds"][1].title.startswith("🥇")
-        # dicas da Riot só na primeira imagem; a segunda leva só o motivo
-        assert usados[0][1] == ["Por que essa página?", "Como jogar de Fiora"]
-        assert usados[1][1] == ["Por que essa página?"]
+        assert set(kwargs) == {"file"} and kwargs["file"].filename == "runas.png"
+        n, motivos, dicas = chamadas[0]
+        assert n == 2 and motivos == ["Por que essa página?", "Por que essa página?"]
+        assert dicas == ["Como jogar de Fiora"]
+
+    async def test_comando_counters_em_imagem(self, cog):
+        cog.opgg._fetch = AsyncMock(side_effect=lambda url: make_html(counters_flight(ENTRIES)))
+        cog.opgg._min_interval = 0
+        recebidos = []
+
+        async def counters_file(champ, counters, cards, filename):
+            recebidos.append([c.title for c in cards])
+            return discord.File(io.BytesIO(b"png"), filename=filename)
+
+        cog._counters_file = counters_file
+        inter = Mock(spec=discord.Interaction)
+        inter.response = Mock(defer=AsyncMock())
+        inter.followup = Mock(send=AsyncMock())
+        await LolMatchupCog.lol_counters.callback(cog, inter, "fiora", None)
+        assert set(inter.followup.send.await_args.kwargs) == {"file"}
+        assert recebidos == [["Como jogar de Fiora"]]
+
+    async def test_comando_counters_fallback_em_texto(self, cog):
+        cog.opgg._fetch = AsyncMock(side_effect=lambda url: make_html(counters_flight(ENTRIES)))
+        cog.opgg._min_interval = 0
+        cog._counters_file = AsyncMock(return_value=None)
+        inter = Mock(spec=discord.Interaction)
+        inter.response = Mock(defer=AsyncMock())
+        inter.followup = Mock(send=AsyncMock())
+        await LolMatchupCog.lol_counters.callback(cog, inter, "fiora", None)
+        assert "Matchups de Fiora" in inter.followup.send.await_args.kwargs["embed"].title
