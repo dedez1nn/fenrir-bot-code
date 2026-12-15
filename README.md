@@ -1,164 +1,94 @@
-# Fenrir
+![Fenrir](docs/img/banner.png)
 
-Fenrir é um stack para Discord composto por bot, API administrativa e PostgreSQL. O projeto reúne economia, progressão, guilds, aventuras, moderação, integrações externas e pagamento premium via Mercado Pago, com fallback para JSON quando o banco não está disponível.
+<h1 align="center">Fenrir</h1>
 
-## Arquitetura
+<p align="center">Stack completa para Discord: <b>bot</b>, <b>API administrativa</b> e <b>PostgreSQL</b>.<br>Economia, guildas, aventuras, moderação, integrações e premium via Mercado Pago.</p>
 
-- `main.py` sobe o bot Discord.
-- `api/main.py` sobe a API administrativa FastAPI.
-- `db/` concentra pool, migrações e cache de `server_config`.
-- `repositories/` concentra acesso assíncrono às tabelas principais.
-- `docker-compose.yml` sobe `postgres`, `bot` e `api`.
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
+  <img src="https://img.shields.io/badge/discord.py-bot-5865F2?logo=discord&logoColor=white">
+  <img src="https://img.shields.io/badge/FastAPI-admin-009688?logo=fastapi&logoColor=white">
+  <img src="https://img.shields.io/badge/PostgreSQL-asyncpg-4169E1?logo=postgresql&logoColor=white">
+  <img src="https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white">
+  <img src="https://img.shields.io/badge/testes-162%20passando-2EA44F?logo=pytest&logoColor=white">
+</p>
 
-O bot tenta usar Postgres no boot. Se `DATABASE_URL` estiver ausente ou o banco estiver indisponível, ele continua operando em modo legado com JSON.
-
-## Operação Atual
-
-No boot, o bot inicializa banco e config, carrega automaticamente todas as cogs com `setup()`, sincroniza slash commands e inicia o listener de `pg_notify` para recarga de cache. O estado atual é híbrido: parte da configuração já vem de `server_config`, `antispam_config` e `antinuke_config`, mas ainda existem IDs e defaults hardcoded em alguns fluxos.
+<table><tr>
+<td width="50%"><img src="docs/img/matchup.png" alt="Imagem de matchup de League of Legends gerada pelo bot"></td>
+<td width="50%"><img src="docs/img/counters.png" alt="Imagem de counters gerada pelo bot"></td>
+</tr><tr>
+<td align="center"><sub>Matchup de LoL desenhado pelo bot</sub></td>
+<td align="center"><sub>Counters de um campeão</sub></td>
+</tr></table>
 
 ## Funcionalidades
 
-### Economia e progressão
+| Área | O que tem |
+|---|---|
+| **Economia e progressão** | FenrirCoins, daily com sequência, rankings, XP por mensagem, voz e aventura, loja com cooldown por item |
+| **Guildas e aventuras** | Banco, nível, alianças e raids; uma aventura ativa por usuário |
+| **Moderação** | Antispam e antinuke configuráveis, bloqueio de convites, remoção de bots não autorizados, tickets |
+| **Integrações** | Riot Games (matchups, runas e counters em imagem), Steam, GNews |
+| **Premium** | Ativação por pagamento no Mercado Pago, com webhook |
 
-- `FenrirCoins`, daily, streak e rankings.
-- XP por mensagem, voz e aventuras.
-- Multiplicadores premium, dobro de XP e bônus de guild.
-- Loja com itens e cooldown por item.
+## Arquitetura
 
-### Guilds e aventuras
-
-- Criação e gerenciamento de guilds.
-- Banco, nível, XP, alianças e raids.
-- Uma aventura ativa por usuário, com persistência em DB ou fallback JSON.
-
-### Moderação e automação
-
-- Antispam configurável.
-- Antinuke configurável.
-- Bloqueio de convites de outros servidores.
-- Auto-remove de bots não autorizados.
-- Tickets, entrada e utilidades de moderação.
-
-### Integrações
-
-- Riot Games API.
-- Steam API.
-- GNews.
-- Mercado Pago para ativação de premium.
-
-## Setup
-
-1. Clone o repositório.
-
-```bash
-git clone https://github.com/dedez1nn/Fenrir-BOT-CODE.git
-cd Fenrir-BOT-CODE
+```
+Discord ◀──▶ bot (discord.py) ──┐
+                                ├──▶ PostgreSQL ◀── API admin (FastAPI) ◀── painel
+         pg_notify('fenrir_cache') ◀────────────────┘   (invalida cache sem reiniciar o bot)
 ```
 
-2. Instale as dependências.
+- O bot e a API conversam pelo banco. Depois de uma alteração, a API avisa o bot com `pg_notify` e o cache é recarregado na hora.
+- Sem `DATABASE_URL` ou com o banco fora do ar, o bot continua funcionando em modo legado com JSON.
 
-```bash
-pip install -r requirements.txt
-pip install -r api/requirements.txt
+```
+main.py           bot
+api/main.py       API administrativa
+db/               pool, migrações e cache de server_config
+repositories/     acesso assíncrono às tabelas
+cogs/ services/   comandos e integrações
 ```
 
-3. Crie o `.env`.
+## Rodando
 
 ```bash
 cp .env.example .env
+docker compose up --build        # postgres + bot + api
 ```
 
-## Variáveis de ambiente
-
-### Bot
-
-- `TOKEN` — token do bot no Discord.
-- `ACCESS_TOKEN` — access token do Mercado Pago.
-- `GUILD_ID` — guild principal usada para carregar `server_config`.
-- `LOG_LEVEL` — padrão `INFO`.
-- `ENVIRONMENT` — padrão `development`.
-
-### Banco
-
-- `POSTGRES_DB`
-- `POSTGRES_USER`
-- `POSTGRES_PASSWORD`
-- `DATABASE_URL`
-
-### API admin
-
-- `API_PORT` — padrão `8000`.
-- `DISCORD_CLIENT_ID`
-- `DISCORD_CLIENT_SECRET`
-- `DISCORD_REDIRECT_URI`
-- `JWT_SECRET`
-- `ADMIN_ROLE_IDS`
-- `MP_WEBHOOK_SECRET`
-- `CORS_ORIGINS`
-
-### Integrações externas
-
-- `RIOT_API_KEY`
-- `RIOT_REGION`
-- `STEAM_API_KEY`
-- `GNEWS_API_KEY`
-
-Veja `.env.example` para os valores padrão e comentários de cada campo.
-
-## Execução
-
-### Bot local
+<details>
+<summary>Sem Docker</summary>
 
 ```bash
+pip install -r requirements.txt -r api/requirements.txt
+docker compose up -d postgres
+python -m scripts.db_setup       # migrações e importação dos JSONs
 python main.py
 ```
+</details>
 
-### Stack completa com Docker
+<details>
+<summary>Variáveis de ambiente</summary>
 
-```bash
-docker compose up --build
-```
+| Grupo | Variáveis |
+|---|---|
+| Bot | `TOKEN`, `ACCESS_TOKEN` (Mercado Pago), `GUILD_ID`, `LOG_LEVEL`, `ENVIRONMENT` |
+| Banco | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `DATABASE_URL` |
+| API admin | `API_PORT`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI`, `JWT_SECRET`, `ADMIN_ROLE_IDS`, `MP_WEBHOOK_SECRET`, `CORS_ORIGINS` |
+| Integrações | `RIOT_API_KEY`, `RIOT_REGION`, `STEAM_API_KEY`, `GNEWS_API_KEY` |
 
-### Apenas Postgres para desenvolvimento local
-
-```bash
-docker compose up -d postgres
-```
-
-### Aplicar migrações e importar JSONs manualmente
-
-```bash
-python -m scripts.db_setup
-python -m scripts.db_setup --no-import
-```
+Valores padrão comentados em `.env.example`.
+</details>
 
 ## API administrativa
 
-A API FastAPI expõe atualmente:
-
-- `/health`
-- `/auth/*`
-- `/webhooks/mercadopago`
-- `/config/{guild_id}`
-- `/items`
-- `/users`
-- `/antispam/config/{guild_id}`
-- `/antispam/audit/{guild_id}`
-- `/antinuke/config/{guild_id}`
-
-O bot e a API se comunicam pelo banco. Após mutações relevantes, a API usa `pg_notify('fenrir_cache', ...)` para invalidar cache no bot sem restart.
+`/health` · `/auth/*` · `/webhooks/mercadopago` · `/config/{guild_id}` · `/items` · `/users` · `/antispam/config/{guild_id}` · `/antispam/audit/{guild_id}` · `/antinuke/config/{guild_id}`
 
 ## Testes
 
 ```bash
 pytest
-pytest tests/test_aventura.py
-pytest tests/test_aventura.py::TestAventuraCog::test_init
 ```
 
-Estado verificado nesta base: `162 passed`, com warnings de compatibilidade e uso de `datetime.utcnow()`.
-
-## Referências
-
-- `MIGRATION.md` descreve a evolução da migração para PostgreSQL e API.
-- `CLAUDE.md` documenta contratos técnicos e convenções para trabalhar no código.
+Histórico da migração para PostgreSQL em [`MIGRATION.md`](MIGRATION.md) e plano da migração para MongoDB em [`MONGO_MIGRATION.md`](MONGO_MIGRATION.md).
